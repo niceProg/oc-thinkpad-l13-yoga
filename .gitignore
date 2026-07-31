@@ -1,0 +1,13 @@
+.DS_Store
+.Spotlight-V100
+.Trashes
+.fseventsd
+
+# Log & panic dump dari OpenCore
+opencore-*.txt
+panic-*.txt
+
+# Backup config lokal — berisi identitas SMBIOS asli, jangan pernah ikut ter-commit
+config.plist.bak*
+RESCUE.plist
+*.plist.bak-*
