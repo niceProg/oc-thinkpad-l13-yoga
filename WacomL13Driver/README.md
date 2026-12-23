@@ -11,10 +11,10 @@ Di macOS Sequoia (15.7.7), perangkat `056a:51f6` terdeteksi lewat USB dan hanya 
 
 ## Fitur
 
-- **Touchscreen (`Report ID 0x0c`)** — 1 jari: tap/klik, double-tap, dan drag; 2 jari: scroll vertikal & horizontal.
+- **Touchscreen (`Report ID 0x0c`)** — 1 jari: tap/klik, double-tap, dan drag (jeda debounce `95 ms`, ambang drag `22 px`); 2 jari: scroll kontinu dengan `ScrollPhase`.
 - **Gesture 3 / 4 / 5 jari** —
-  - 3 jari swipe atas/bawah: Mission Control / App Exposé
-  - 3 jari swipe kiri/kanan: pindah Space
+  - 3 jari swipe atas/bawah: Mission Control / App Exposé (`CoreDockSendNotification`)
+  - 3 jari swipe kiri/kanan: pindah Space (`Ctrl + ←/→`)
   - 4 jari swipe atas/bawah: Mission Control / Show Desktop
   - 4 jari swipe kiri/kanan: `Cmd+Tab` / `Cmd+Shift+Tab`
   - 4 atau 5 jari pinch-in / pinch-out: Launchpad / Show Desktop
@@ -31,7 +31,9 @@ Butuh Xcode Command Line Tools (`clang`):
 ```bash
 cd WacomL13Driver
 clang -O2 -Wall -Wextra wacom_l13_driver.c -o wacom_l13_driver \
-  -framework IOKit -framework CoreFoundation -framework CoreGraphics
+  -framework IOKit -framework CoreFoundation -framework CoreGraphics -framework ApplicationServices
+
+codesign --force --sign - --identifier com.wacom.l13-driver wacom_l13_driver
 
 clang -O2 -Wall -Wextra flip_screen.c -o flip_screen \
   -framework CoreGraphics -framework CoreFoundation -framework IOKit

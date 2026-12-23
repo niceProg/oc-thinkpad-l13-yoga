@@ -3,15 +3,21 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <signal.h>
 #include <spawn.h>
 #include <time.h>
+#include <unistd.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/hid/IOHIDManager.h>
 #include <CoreGraphics/CoreGraphics.h>
+#include <ApplicationServices/ApplicationServices.h>
 
 extern char **environ;
+
+typedef void (*CoreDockSendNotificationFn)(CFStringRef, void *);
+static CoreDockSendNotificationFn g_dock_notify = NULL;
 
 #define WACOM_VID 0x056a
 #define WACOM_PID 0x51f6
@@ -51,11 +57,17 @@ static CGPoint g_pen_last_pt = {0, 0};
 
 // Touch state
 static bool g_touch_down = false;
+static bool g_touch_pending = false;
+static double g_touch_pending_time = 0;
+static CGPoint g_touch_pending_pt = {0, 0};
 static uint16_t g_touch_primary_id = 0;
 static CGPoint g_touch_last_pt = {0, 0};
 static int g_click_count = 0;
 static double g_last_click_time = 0;
 static CGPoint g_last_click_pt = {0, 0};
+
+#define TOUCH_CLICK_DELAY_SEC 0.095
+#define TOUCH_DRAG_COMMIT_PX  22.0
 
 // 2-finger scroll state
 static bool g_scroll_active = false;
@@ -134,30 +146,67 @@ static void post_mouse_event(CGEventType type, CGPoint pt, CGMouseButton btn,
     CFRelease(ev);
 }
 
-static void post_scroll(int32_t dy, int32_t dx) {
+static void post_scroll_phase(int32_t dy, int32_t dx, int64_t phase) {
     CGEventRef ev = CGEventCreateScrollWheelEvent2(g_event_src, kCGScrollEventUnitPixel, 2, dy, dx, 0);
     if (!ev) return;
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventScrollPhase, phase);
     CGEventPost(kCGHIDEventTap, ev);
     CFRelease(ev);
 }
 
-static void post_key_combo(CGKeyCode key, CGEventFlags flags) {
+static void end_scroll_if_active(void) {
+    if (g_scroll_active) {
+        post_scroll_phase(0, 0, 4); // kCGScrollPhaseEnded
+        g_scroll_active = false;
+    }
+}
+
+static void dock_notify(CFStringRef notif) {
+    if (!g_dock_notify) {
+        g_dock_notify = (CoreDockSendNotificationFn)dlsym(RTLD_DEFAULT, "CoreDockSendNotification");
+    }
+    if (g_dock_notify) {
+        g_dock_notify(notif, NULL);
+    }
+}
+
+static void post_key_combo(CGKeyCode key, CGEventFlags flags, bool is_arrow) {
+    CGEventFlags full_flags = flags;
+    if (is_arrow) {
+        full_flags |= (kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskNumericPad);
+    }
+
+    // Send explicit modifier key-down events so macOS symbolic hotkeys & App Switcher recognize them
+    CGEventRef mod_ctrl_d  = (flags & kCGEventFlagMaskControl) ? CGEventCreateKeyboardEvent(g_event_src, 59, true)  : NULL;
+    CGEventRef mod_shift_d = (flags & kCGEventFlagMaskShift)   ? CGEventCreateKeyboardEvent(g_event_src, 56, true)  : NULL;
+    CGEventRef mod_cmd_d   = (flags & kCGEventFlagMaskCommand) ? CGEventCreateKeyboardEvent(g_event_src, 55, true)  : NULL;
+    if (mod_ctrl_d)  { CGEventSetFlags(mod_ctrl_d, flags);  CGEventPost(kCGHIDEventTap, mod_ctrl_d);  CFRelease(mod_ctrl_d); }
+    if (mod_shift_d) { CGEventSetFlags(mod_shift_d, flags); CGEventPost(kCGHIDEventTap, mod_shift_d); CFRelease(mod_shift_d); }
+    if (mod_cmd_d)   { CGEventSetFlags(mod_cmd_d, flags);   CGEventPost(kCGHIDEventTap, mod_cmd_d);   CFRelease(mod_cmd_d); }
+
+    usleep(8000);
+
     CGEventRef down = CGEventCreateKeyboardEvent(g_event_src, key, true);
     CGEventRef up   = CGEventCreateKeyboardEvent(g_event_src, key, false);
     if (down && up) {
-        CGEventSetFlags(down, flags);
-        CGEventSetFlags(up, flags);
+        CGEventSetFlags(down, full_flags);
+        CGEventSetFlags(up, full_flags);
         CGEventPost(kCGHIDEventTap, down);
+        usleep(12000);
         CGEventPost(kCGHIDEventTap, up);
     }
     if (down) CFRelease(down);
     if (up) CFRelease(up);
-}
 
-static void open_app_async(const char *app_name) {
-    pid_t pid;
-    char *argv[] = { "/usr/bin/open", "-a", (char *)app_name, NULL };
-    posix_spawn(&pid, "/usr/bin/open", NULL, NULL, argv, environ);
+    usleep(8000);
+
+    CGEventRef mod_cmd_u   = (flags & kCGEventFlagMaskCommand) ? CGEventCreateKeyboardEvent(g_event_src, 55, false) : NULL;
+    CGEventRef mod_shift_u = (flags & kCGEventFlagMaskShift)   ? CGEventCreateKeyboardEvent(g_event_src, 56, false) : NULL;
+    CGEventRef mod_ctrl_u  = (flags & kCGEventFlagMaskControl) ? CGEventCreateKeyboardEvent(g_event_src, 59, false) : NULL;
+    if (mod_cmd_u)   { CGEventSetFlags(mod_cmd_u, 0);   CGEventPost(kCGHIDEventTap, mod_cmd_u);   CFRelease(mod_cmd_u); }
+    if (mod_shift_u) { CGEventSetFlags(mod_shift_u, 0); CGEventPost(kCGHIDEventTap, mod_shift_u); CFRelease(mod_shift_u); }
+    if (mod_ctrl_u)  { CGEventSetFlags(mod_ctrl_u, 0);  CGEventPost(kCGHIDEventTap, mod_ctrl_u);  CFRelease(mod_ctrl_u); }
 }
 
 static void toggle_flip_screen_async(void) {
@@ -191,23 +240,23 @@ static void trigger_gesture(int fingers, double dx, double dy, double dr) {
     const double pinch_thresh = 55.0;
     const char *label = NULL;
 
-    bool is_pinch = fabs(dr) > pinch_thresh && fabs(dr) > fabs(dx) * 0.6 && fabs(dr) > fabs(dy) * 0.6;
+    bool is_pinch = fabs(dr) > pinch_thresh && fabs(dr) > fabs(dx) && fabs(dr) > fabs(dy);
     bool is_horiz = fabs(dx) > swipe_thresh && fabs(dx) >= fabs(dy);
     bool is_vert  = fabs(dy) > swipe_thresh && fabs(dy) > fabs(dx);
 
     if (fingers >= 5) {
         if (is_pinch && dr < 0) {
             label = "5F pinch-in -> Launchpad";
-            open_app_async("Launchpad");
+            dock_notify(CFSTR("com.apple.launchpad.toggle"));
         } else if (is_pinch && dr > 0) {
             label = "5F pinch-out -> Show Desktop";
-            post_key_combo(99, kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn); // Cmd+F3
+            dock_notify(CFSTR("com.apple.showdesktop.awake"));
         } else if (is_vert && dy < 0) {
             label = "5F swipe-up -> Mission Control";
-            post_key_combo(126, kCGEventFlagMaskControl); // Ctrl+Up
+            dock_notify(CFSTR("com.apple.expose.awake"));
         } else if (is_vert && dy > 0) {
             label = "5F swipe-down -> Show Desktop";
-            post_key_combo(99, kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn); // Cmd+F3
+            dock_notify(CFSTR("com.apple.showdesktop.awake"));
         } else if (is_horiz) {
             label = "5F swipe-horiz -> Flip Screen (0/180)";
             toggle_flip_screen_async();
@@ -215,45 +264,43 @@ static void trigger_gesture(int fingers, double dx, double dy, double dr) {
     } else if (fingers == 4) {
         if (is_pinch && dr < 0) {
             label = "4F pinch-in -> Launchpad";
-            open_app_async("Launchpad");
+            dock_notify(CFSTR("com.apple.launchpad.toggle"));
         } else if (is_pinch && dr > 0) {
             label = "4F pinch-out -> Show Desktop";
-            post_key_combo(99, kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn); // Cmd+F3
+            dock_notify(CFSTR("com.apple.showdesktop.awake"));
         } else if (is_vert && dy < 0) {
             label = "4F swipe-up -> Mission Control";
-            post_key_combo(126, kCGEventFlagMaskControl); // Ctrl+Up
+            dock_notify(CFSTR("com.apple.expose.awake"));
         } else if (is_vert && dy > 0) {
             label = "4F swipe-down -> Show Desktop";
-            post_key_combo(99, kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn); // Cmd+F3
+            dock_notify(CFSTR("com.apple.showdesktop.awake"));
         } else if (is_horiz && dx < 0) {
             label = "4F swipe-left -> Next App";
-            post_key_combo(48, kCGEventFlagMaskCommand); // Cmd+Tab
+            post_key_combo(48, kCGEventFlagMaskCommand, false); // Cmd+Tab
         } else if (is_horiz && dx > 0) {
             label = "4F swipe-right -> Prev App";
-            post_key_combo(48, kCGEventFlagMaskCommand | kCGEventFlagMaskShift); // Cmd+Shift+Tab
+            post_key_combo(48, kCGEventFlagMaskCommand | kCGEventFlagMaskShift, false); // Cmd+Shift+Tab
         }
     } else if (fingers == 3) {
         if (is_vert && dy < 0) {
             label = "3F swipe-up -> Mission Control";
-            post_key_combo(126, kCGEventFlagMaskControl); // Ctrl+Up
+            dock_notify(CFSTR("com.apple.expose.awake"));
         } else if (is_vert && dy > 0) {
             label = "3F swipe-down -> App Expose";
-            post_key_combo(125, kCGEventFlagMaskControl); // Ctrl+Down
+            dock_notify(CFSTR("com.apple.expose.front.awake"));
         } else if (is_horiz && dx < 0) {
             label = "3F swipe-left -> Next Space";
-            post_key_combo(124, kCGEventFlagMaskControl); // Ctrl+Right
+            post_key_combo(124, kCGEventFlagMaskControl, true); // Ctrl+Right
         } else if (is_horiz && dx > 0) {
             label = "3F swipe-right -> Prev Space";
-            post_key_combo(123, kCGEventFlagMaskControl); // Ctrl+Left
+            post_key_combo(123, kCGEventFlagMaskControl, true); // Ctrl+Left
         }
     }
 
     if (label) {
         g_gesture_fired = true;
-        if (g_debug) {
-            printf("[GESTURE] %s (dx=%.1f dy=%.1f dr=%.1f)\n", label, dx, dy, dr);
-            fflush(stdout);
-        }
+        printf("[GESTURE] %s (dx=%.1f dy=%.1f dr=%.1f)\n", label, dx, dy, dr);
+        fflush(stdout);
     }
 }
 
@@ -341,6 +388,7 @@ static void handle_pen_report(const uint8_t *buf, CFIndex len, double t) {
         post_mouse_event(kCGEventLeftMouseUp, g_touch_last_pt, kCGMouseButtonLeft, 1, false, 0.0, 0.0, 0.0);
         g_touch_down = false;
     }
+    g_touch_pending = false;
     g_scroll_active = false;
     g_gesture_active = false;
     g_gesture_fired = false;
@@ -448,8 +496,15 @@ static void handle_touch_report(const uint8_t *buf, CFIndex len, double t) {
         g_gesture_fired = false;
         g_gesture_peak_fingers = 0;
         g_gesture_last_count = 0;
-        g_scroll_active = false;
-        if (g_touch_down) {
+        end_scroll_if_active();
+        if (g_touch_pending) {
+            // Quick single-finger tap (< 95ms): fire clean tap click on release
+            g_touch_pending = false;
+            post_mouse_event(kCGEventMouseMoved, g_touch_pending_pt, kCGMouseButtonLeft, 0, false, 0.0, 0.0, 0.0);
+            int64_t cs = next_click_state(t, g_touch_pending_pt);
+            post_mouse_event(kCGEventLeftMouseDown, g_touch_pending_pt, kCGMouseButtonLeft, cs, false, 0.0, 0.0, 0.0);
+            post_mouse_event(kCGEventLeftMouseUp, g_touch_pending_pt, kCGMouseButtonLeft, cs, false, 0.0, 0.0, 0.0);
+        } else if (g_touch_down) {
             post_mouse_event(kCGEventLeftMouseUp, g_touch_last_pt, kCGMouseButtonLeft, g_click_count, false, 0.0, 0.0, 0.0);
             g_touch_down = false;
         }
@@ -458,11 +513,12 @@ static void handle_touch_report(const uint8_t *buf, CFIndex len, double t) {
 
     // 3 / 4 / 5 fingers -> macOS gestures (Mission Control, Spaces, Expose, Apps, Launchpad, Show Desktop)
     if (active_count >= 3 || g_gesture_active) {
+        g_touch_pending = false;
         if (g_touch_down) {
             post_mouse_event(kCGEventLeftMouseUp, g_touch_last_pt, kCGMouseButtonLeft, 1, false, 0.0, 0.0, 0.0);
             g_touch_down = false;
         }
-        g_scroll_active = false;
+        end_scroll_if_active();
 
         if (active_count >= 3 && !g_gesture_fired) {
             double cx = 0.0, cy = 0.0, cr = 0.0;
@@ -486,40 +542,62 @@ static void handle_touch_report(const uint8_t *buf, CFIndex len, double t) {
         return;
     }
 
-    // 2 fingers -> smooth pixel scroll
+    // 2 fingers -> smooth continuous pixel scroll with phase (native Launchpad/Spaces paging)
     if (active_count == 2) {
+        // Cancel pending 1-finger tap so Launchpad/background doesn't receive a stray click!
+        g_touch_pending = false;
         if (g_touch_down) {
             post_mouse_event(kCGEventLeftMouseUp, g_touch_last_pt, kCGMouseButtonLeft, 1, false, 0.0, 0.0, 0.0);
             g_touch_down = false;
         }
         double mx = 0.5 * (active[0].x + active[1].x);
         double my = 0.5 * (active[0].y + active[1].y);
-        if (g_scroll_active) {
-            int32_t dx = (int32_t)lround((mx - g_scroll_last_x) * 1.5);
-            int32_t dy = (int32_t)lround((my - g_scroll_last_y) * 1.5);
+        if (!g_scroll_active) {
+            g_scroll_active = true;
+            g_scroll_last_x = mx;
+            g_scroll_last_y = my;
+            post_scroll_phase(0, 0, 1); // kCGScrollPhaseBegan
+        } else {
+            int32_t dx = (int32_t)lround((mx - g_scroll_last_x) * 2.0);
+            int32_t dy = (int32_t)lround((my - g_scroll_last_y) * 2.0);
             if (dx != 0 || dy != 0) {
-                post_scroll(dy, dx);
+                post_scroll_phase(dy, dx, 2); // kCGScrollPhaseChanged
             }
+            g_scroll_last_x = mx;
+            g_scroll_last_y = my;
         }
-        g_scroll_active = true;
-        g_scroll_last_x = mx;
-        g_scroll_last_y = my;
         return;
     } else {
-        g_scroll_active = false;
+        end_scroll_if_active();
     }
 
-    // 1 finger -> click & drag
+    // 1 finger -> click & drag (with 55ms delay so 2/3/4/5-finger gestures don't trigger stray clicks)
     if (active_count == 1) {
         CGPoint pt = { active[0].x, active[0].y };
         if (!g_touch_down) {
-            g_touch_primary_id = active[0].id;
-            g_touch_last_pt = pt;
-            // Move first so hover targets (tabs, buttons) receive enter before click
-            post_mouse_event(kCGEventMouseMoved, pt, kCGMouseButtonLeft, 0, false, 0.0, 0.0, 0.0);
-            int64_t cs = next_click_state(t, pt);
-            post_mouse_event(kCGEventLeftMouseDown, pt, kCGMouseButtonLeft, cs, false, 0.0, 0.0, 0.0);
-            g_touch_down = true;
+            if (!g_touch_pending) {
+                g_touch_pending = true;
+                g_touch_pending_time = t;
+                g_touch_pending_pt = pt;
+                g_touch_primary_id = active[0].id;
+                g_touch_last_pt = pt;
+                return;
+            }
+            double ddx = pt.x - g_touch_pending_pt.x;
+            double ddy = pt.y - g_touch_pending_pt.y;
+            bool moved = (ddx * ddx + ddy * ddy) >= (TOUCH_DRAG_COMMIT_PX * TOUCH_DRAG_COMMIT_PX);
+            if ((t - g_touch_pending_time) >= TOUCH_CLICK_DELAY_SEC || moved) {
+                g_touch_pending = false;
+                g_touch_last_pt = pt;
+                // Move first so hover targets (tabs, buttons) receive enter before click
+                post_mouse_event(kCGEventMouseMoved, g_touch_pending_pt, kCGMouseButtonLeft, 0, false, 0.0, 0.0, 0.0);
+                int64_t cs = next_click_state(t, g_touch_pending_pt);
+                post_mouse_event(kCGEventLeftMouseDown, g_touch_pending_pt, kCGMouseButtonLeft, cs, false, 0.0, 0.0, 0.0);
+                g_touch_down = true;
+                if (moved) {
+                    post_mouse_event(kCGEventLeftMouseDragged, pt, kCGMouseButtonLeft, cs, false, 0.0, 0.0, 0.0);
+                }
+            }
         } else {
             g_touch_last_pt = pt;
             post_mouse_event(kCGEventLeftMouseDragged, pt, kCGMouseButtonLeft, g_click_count, false, 0.0, 0.0, 0.0);
