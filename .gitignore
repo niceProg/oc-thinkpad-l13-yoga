@@ -11,3 +11,8 @@ panic-*.txt
 config.plist.bak*
 RESCUE.plist
 *.plist.bak-*
+
+# Build output & log WacomL13Driver
+WacomL13Driver/wacom_l13_driver
+WacomL13Driver/wacom_probe
+WacomL13Driver/*.log

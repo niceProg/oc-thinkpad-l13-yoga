@@ -34,6 +34,7 @@ OpenCore EFI untuk Lenovo ThinkPad L13 Yoga (Comet Lake-U), berjalan stabil di
 | Sleep / wake S3 | ✅ diuji |
 | USB mapping (USBToolBox + UTBMap) | ✅ |
 | Webcam | ✅ (kernel panic sudah diperbaiki) |
+| Touchscreen & Pen Stylus Wacom (`056a:51f6`) | ✅ via [WacomL13Driver](WacomL13Driver/) |
 
 ## Isi
 
