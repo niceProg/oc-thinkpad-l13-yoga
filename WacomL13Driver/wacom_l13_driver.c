@@ -5,10 +5,13 @@
 #include <string.h>
 #include <math.h>
 #include <signal.h>
+#include <spawn.h>
 #include <time.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/hid/IOHIDManager.h>
 #include <CoreGraphics/CoreGraphics.h>
+
+extern char **environ;
 
 #define WACOM_VID 0x056a
 #define WACOM_PID 0x51f6
@@ -34,8 +37,9 @@ static volatile sig_atomic_t g_running = 1;
 static CFRunLoopRef g_runloop = NULL;
 static CGEventSourceRef g_event_src = NULL;
 
-// Screen bounds (refreshed periodically in case resolution/rotation changes)
+// Screen bounds & rotation (refreshed periodically in case resolution/flip changes)
 static CGRect g_bounds = { {0, 0}, {1920, 1080} };
+static int g_rotation = 0;
 static double g_last_bounds_check = 0;
 
 // Pen state
@@ -58,6 +62,15 @@ static bool g_scroll_active = false;
 static double g_scroll_last_x = 0;
 static double g_scroll_last_y = 0;
 
+// 3/4/5-finger gesture state
+static bool g_gesture_active = false;
+static bool g_gesture_fired = false;
+static int g_gesture_peak_fingers = 0;
+static int g_gesture_last_count = 0;
+static double g_gesture_start_x = 0;
+static double g_gesture_start_y = 0;
+static double g_gesture_start_r = 0;
+
 // Rate-limited debug counters
 static uint64_t g_pen_dbg = 0;
 static uint64_t g_touch_dbg = 0;
@@ -69,10 +82,26 @@ static double now_sec(void) {
 }
 
 static void refresh_bounds(double t) {
-    if (t - g_last_bounds_check > 1.0) {
-        g_bounds = CGDisplayBounds(CGMainDisplayID());
+    if (t - g_last_bounds_check > 0.5) {
+        CGDirectDisplayID d = CGMainDisplayID();
+        g_bounds = CGDisplayBounds(d);
+        g_rotation = (int)llround(CGDisplayRotation(d));
         g_last_bounds_check = t;
     }
+}
+
+static CGPoint map_norm_to_screen(double nx, double ny) {
+    if (nx < 0.0) nx = 0.0; else if (nx > 1.0) nx = 1.0;
+    if (ny < 0.0) ny = 0.0; else if (ny > 1.0) ny = 1.0;
+    if (g_rotation == 180) {
+        nx = 1.0 - nx;
+        ny = 1.0 - ny;
+    }
+    CGPoint pt = {
+        g_bounds.origin.x + nx * g_bounds.size.width,
+        g_bounds.origin.y + ny * g_bounds.size.height
+    };
+    return pt;
 }
 
 static double clamp01(double v) {
@@ -110,6 +139,122 @@ static void post_scroll(int32_t dy, int32_t dx) {
     if (!ev) return;
     CGEventPost(kCGHIDEventTap, ev);
     CFRelease(ev);
+}
+
+static void post_key_combo(CGKeyCode key, CGEventFlags flags) {
+    CGEventRef down = CGEventCreateKeyboardEvent(g_event_src, key, true);
+    CGEventRef up   = CGEventCreateKeyboardEvent(g_event_src, key, false);
+    if (down && up) {
+        CGEventSetFlags(down, flags);
+        CGEventSetFlags(up, flags);
+        CGEventPost(kCGHIDEventTap, down);
+        CGEventPost(kCGHIDEventTap, up);
+    }
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+}
+
+static void open_app_async(const char *app_name) {
+    pid_t pid;
+    char *argv[] = { "/usr/bin/open", "-a", (char *)app_name, NULL };
+    posix_spawn(&pid, "/usr/bin/open", NULL, NULL, argv, environ);
+}
+
+static void toggle_flip_screen_async(void) {
+    pid_t pid;
+    char *argv[] = { "/Users/wisnuyumnayudhanta/WacomL13Driver/flip_screen", NULL };
+    posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);
+}
+
+static void compute_centroid_and_radius(const TouchSlot *pts, int count,
+                                        double *out_x, double *out_y, double *out_r) {
+    double sx = 0.0, sy = 0.0;
+    for (int i = 0; i < count; i++) {
+        sx += pts[i].x;
+        sy += pts[i].y;
+    }
+    double cx = sx / count;
+    double cy = sy / count;
+    double sr = 0.0;
+    for (int i = 0; i < count; i++) {
+        double dx = pts[i].x - cx;
+        double dy = pts[i].y - cy;
+        sr += sqrt(dx * dx + dy * dy);
+    }
+    *out_x = cx;
+    *out_y = cy;
+    *out_r = sr / count;
+}
+
+static void trigger_gesture(int fingers, double dx, double dy, double dr) {
+    const double swipe_thresh = 70.0;
+    const double pinch_thresh = 55.0;
+    const char *label = NULL;
+
+    bool is_pinch = fabs(dr) > pinch_thresh && fabs(dr) > fabs(dx) * 0.6 && fabs(dr) > fabs(dy) * 0.6;
+    bool is_horiz = fabs(dx) > swipe_thresh && fabs(dx) >= fabs(dy);
+    bool is_vert  = fabs(dy) > swipe_thresh && fabs(dy) > fabs(dx);
+
+    if (fingers >= 5) {
+        if (is_pinch && dr < 0) {
+            label = "5F pinch-in -> Launchpad";
+            open_app_async("Launchpad");
+        } else if (is_pinch && dr > 0) {
+            label = "5F pinch-out -> Show Desktop";
+            post_key_combo(99, kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn); // Cmd+F3
+        } else if (is_vert && dy < 0) {
+            label = "5F swipe-up -> Mission Control";
+            post_key_combo(126, kCGEventFlagMaskControl); // Ctrl+Up
+        } else if (is_vert && dy > 0) {
+            label = "5F swipe-down -> Show Desktop";
+            post_key_combo(99, kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn); // Cmd+F3
+        } else if (is_horiz) {
+            label = "5F swipe-horiz -> Flip Screen (0/180)";
+            toggle_flip_screen_async();
+        }
+    } else if (fingers == 4) {
+        if (is_pinch && dr < 0) {
+            label = "4F pinch-in -> Launchpad";
+            open_app_async("Launchpad");
+        } else if (is_pinch && dr > 0) {
+            label = "4F pinch-out -> Show Desktop";
+            post_key_combo(99, kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn); // Cmd+F3
+        } else if (is_vert && dy < 0) {
+            label = "4F swipe-up -> Mission Control";
+            post_key_combo(126, kCGEventFlagMaskControl); // Ctrl+Up
+        } else if (is_vert && dy > 0) {
+            label = "4F swipe-down -> Show Desktop";
+            post_key_combo(99, kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn); // Cmd+F3
+        } else if (is_horiz && dx < 0) {
+            label = "4F swipe-left -> Next App";
+            post_key_combo(48, kCGEventFlagMaskCommand); // Cmd+Tab
+        } else if (is_horiz && dx > 0) {
+            label = "4F swipe-right -> Prev App";
+            post_key_combo(48, kCGEventFlagMaskCommand | kCGEventFlagMaskShift); // Cmd+Shift+Tab
+        }
+    } else if (fingers == 3) {
+        if (is_vert && dy < 0) {
+            label = "3F swipe-up -> Mission Control";
+            post_key_combo(126, kCGEventFlagMaskControl); // Ctrl+Up
+        } else if (is_vert && dy > 0) {
+            label = "3F swipe-down -> App Expose";
+            post_key_combo(125, kCGEventFlagMaskControl); // Ctrl+Down
+        } else if (is_horiz && dx < 0) {
+            label = "3F swipe-left -> Next Space";
+            post_key_combo(124, kCGEventFlagMaskControl); // Ctrl+Right
+        } else if (is_horiz && dx > 0) {
+            label = "3F swipe-right -> Prev Space";
+            post_key_combo(123, kCGEventFlagMaskControl); // Ctrl+Left
+        }
+    }
+
+    if (label) {
+        g_gesture_fired = true;
+        if (g_debug) {
+            printf("[GESTURE] %s (dx=%.1f dy=%.1f dr=%.1f)\n", label, dx, dy, dr);
+            fflush(stdout);
+        }
+    }
 }
 
 static void release_all_buttons(void) {
@@ -170,10 +315,7 @@ static void handle_pen_report(const uint8_t *buf, CFIndex len, double t) {
     bool effective_tip = tip || (in_range && raw_p > 15);
     double pressure = (double)raw_p / PEN_MAX_P;
 
-    CGPoint pt = {
-        g_bounds.origin.x + clamp01((double)raw_x / PEN_MAX_X) * g_bounds.size.width,
-        g_bounds.origin.y + clamp01((double)raw_y / PEN_MAX_Y) * g_bounds.size.height
-    };
+    CGPoint pt = map_norm_to_screen((double)raw_x / PEN_MAX_X, (double)raw_y / PEN_MAX_Y);
 
     if (g_debug && ((g_pen_dbg++ % 15 == 0) || tip != g_pen_tip_down || barrel != g_pen_barrel_down)) {
         printf("[PEN] len=%ld flags=0x%02x inRange=%d tip=%d barrel=%d raw=(%u,%u) p=%u -> (%.1f,%.1f)\n",
@@ -200,6 +342,10 @@ static void handle_pen_report(const uint8_t *buf, CFIndex len, double t) {
         g_touch_down = false;
     }
     g_scroll_active = false;
+    g_gesture_active = false;
+    g_gesture_fired = false;
+    g_gesture_peak_fingers = 0;
+    g_gesture_last_count = 0;
 
     g_pen_in_range = true;
     g_pen_last_seen = t;
@@ -279,10 +425,11 @@ static void handle_touch_report(const uint8_t *buf, CFIndex len, double t) {
         uint16_t rx  = (uint16_t)(s[3] | (s[4] << 8));
         uint16_t ry  = (uint16_t)(s[5] | (s[6] << 8));
 
+        CGPoint pt = map_norm_to_screen((double)rx / TOUCH_MAX_X, (double)ry / TOUCH_MAX_Y);
         active[active_count].tip_down = true;
         active[active_count].id = cid;
-        active[active_count].x = g_bounds.origin.x + clamp01((double)rx / TOUCH_MAX_X) * g_bounds.size.width;
-        active[active_count].y = g_bounds.origin.y + clamp01((double)ry / TOUCH_MAX_Y) * g_bounds.size.height;
+        active[active_count].x = pt.x;
+        active[active_count].y = pt.y;
         active_count++;
     }
 
@@ -295,8 +442,52 @@ static void handle_touch_report(const uint8_t *buf, CFIndex len, double t) {
         fflush(stdout);
     }
 
+    // Reset gesture lock only when all fingers lift
+    if (active_count == 0) {
+        g_gesture_active = false;
+        g_gesture_fired = false;
+        g_gesture_peak_fingers = 0;
+        g_gesture_last_count = 0;
+        g_scroll_active = false;
+        if (g_touch_down) {
+            post_mouse_event(kCGEventLeftMouseUp, g_touch_last_pt, kCGMouseButtonLeft, g_click_count, false, 0.0, 0.0, 0.0);
+            g_touch_down = false;
+        }
+        return;
+    }
+
+    // 3 / 4 / 5 fingers -> macOS gestures (Mission Control, Spaces, Expose, Apps, Launchpad, Show Desktop)
+    if (active_count >= 3 || g_gesture_active) {
+        if (g_touch_down) {
+            post_mouse_event(kCGEventLeftMouseUp, g_touch_last_pt, kCGMouseButtonLeft, 1, false, 0.0, 0.0, 0.0);
+            g_touch_down = false;
+        }
+        g_scroll_active = false;
+
+        if (active_count >= 3 && !g_gesture_fired) {
+            double cx = 0.0, cy = 0.0, cr = 0.0;
+            compute_centroid_and_radius(active, active_count, &cx, &cy, &cr);
+
+            if (!g_gesture_active || active_count != g_gesture_last_count) {
+                // Re-anchor baseline when finger count stabilizes/changes so centroid doesn't jump
+                g_gesture_active = true;
+                g_gesture_last_count = active_count;
+                if (active_count > g_gesture_peak_fingers) g_gesture_peak_fingers = active_count;
+                g_gesture_start_x = cx;
+                g_gesture_start_y = cy;
+                g_gesture_start_r = cr;
+            } else {
+                double dx = cx - g_gesture_start_x;
+                double dy = cy - g_gesture_start_y;
+                double dr = cr - g_gesture_start_r;
+                trigger_gesture(g_gesture_peak_fingers, dx, dy, dr);
+            }
+        }
+        return;
+    }
+
     // 2 fingers -> smooth pixel scroll
-    if (active_count >= 2) {
+    if (active_count == 2) {
         if (g_touch_down) {
             post_mouse_event(kCGEventLeftMouseUp, g_touch_last_pt, kCGMouseButtonLeft, 1, false, 0.0, 0.0, 0.0);
             g_touch_down = false;
@@ -332,11 +523,6 @@ static void handle_touch_report(const uint8_t *buf, CFIndex len, double t) {
         } else {
             g_touch_last_pt = pt;
             post_mouse_event(kCGEventLeftMouseDragged, pt, kCGMouseButtonLeft, g_click_count, false, 0.0, 0.0, 0.0);
-        }
-    } else {
-        if (g_touch_down) {
-            post_mouse_event(kCGEventLeftMouseUp, g_touch_last_pt, kCGMouseButtonLeft, g_click_count, false, 0.0, 0.0, 0.0);
-            g_touch_down = false;
         }
     }
 }

@@ -15,4 +15,5 @@ RESCUE.plist
 # Build output & log WacomL13Driver
 WacomL13Driver/wacom_l13_driver
 WacomL13Driver/wacom_probe
+WacomL13Driver/flip_screen
 WacomL13Driver/*.log
